@@ -145,10 +145,46 @@ def parse_link(link):
 
 
 def direct_allowed(name, src, filt):
-    allow = filt.get("fontes_permitidas") or {}
     host = src["owner"].lower()
+    # domínios cadastrados automaticamente a partir dos catálogos (fontes_do_catalogo.yaml): valem só com o
+    # filtro ligado, e os bloqueios vêm antes (blocked_reason), então têm prioridade sobre esta permissão
+    if filt.get("permitir_links_do_catalogo") and not filt.get("_sem_filtro") and host in (filt.get("_auto_hosts") or set()):
+        return True
+    allow = filt.get("fontes_permitidas") or {}
     domains = [d.lower().lstrip(".") for d in (allow.get("dominios") or [])]
     return name in (allow.get("apps") or {}) or any(host == d or host.endswith("." + d) for d in domains)
+
+
+def auto_sources_path(filter_path):
+    return os.path.join(os.path.dirname(os.path.abspath(filter_path)), "fontes_do_catalogo.yaml")
+
+
+def register_catalog_sources(path, catalog_ref, entries):
+    """Grava os domínios de links diretos deste catálogo em fontes_do_catalogo.yaml. Devolve todos os domínios do arquivo."""
+    import yaml
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except OSError:
+        data = {}
+    hosts = data.get("dominios") or {}
+    for name, link, group in entries:
+        src = parse_link(link)
+        if src["kind"] != "direct":
+            continue
+        h = hosts.setdefault(src["owner"].lower(), {"catalogos": [], "exemplos": []})
+        if catalog_ref not in h["catalogos"]:
+            h["catalogos"].append(catalog_ref)
+        if len(h["exemplos"]) < 3 and name not in h["exemplos"]:
+            h["exemplos"].append(name)
+    data["dominios"] = hosts
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("# Gerado pelo oqb-to-kefir: domínios de links diretos achados nos catálogos.\n"
+                "# Valem como permitidos só com o filtro ligado (permitir_links_do_catalogo: true), e os bloqueios\n"
+                "# do filter.yaml têm prioridade. Com --sem-filtro não valem: para isso, copie o domínio para\n"
+                "# fontes_permitidas.dominios no filter.yaml. Pode apagar uma linha para descadastrar.\n")
+        yaml.safe_dump(data, f, allow_unicode=True, sort_keys=True)
+    return set(hosts)
 
 
 def blocked_reason(name, link, group, filt):
@@ -383,12 +419,18 @@ def list_sources(entries, filt):
     if not hosts:
         print("Nenhum link direto: tudo vem de releases do GitHub, GitLab ou Codeberg.")
         return 0
-    print("Links diretos (só entram se o domínio ou o app estiver em fontes_permitidas no filter.yaml):")
+    auto = filt.get("permitir_links_do_catalogo") and not filt.get("_sem_filtro")
+    print("Links diretos " + ("(permitir_links_do_catalogo ligado: entram se passarem pelos bloqueios):" if auto else
+                              "(só entram se o domínio ou o app estiver em fontes_permitidas no filter.yaml):"))
     for host, items in sorted(hosts.items(), key=lambda x: -len(x[1])):
-        ok = direct_allowed(items[0][0], {"owner": host}, filt)
+        blocked = [n for n, g in items if blocked_reason(n, "https://" + host + "/x", g,
+                                                         dict(filt, permitir_links_do_catalogo=False, fontes_permitidas={"dominios": [host]}))]
+        ok = direct_allowed(items[0][0], {"owner": host}, filt) and len(blocked) < len(items)
         groups = sorted({g for _, g in items})
         sample = ", ".join(n for n, _ in items[:4]) + (f" e mais {len(items) - 4}" if len(items) > 4 else "")
-        print(f"  {'[permitido]' if ok else '[bloqueado]'} {host}: {len(items)} link(s), seções {', '.join(groups)}")
+        state = "[permitido]" if ok else "[bloqueado]"
+        extra = f" ({len(blocked)} caem nos bloqueios)" if blocked else ""
+        print(f"  {state} {host}: {len(items)} link(s){extra}, seções {', '.join(groups)}")
         print(f"      ex.: {sample}")
     print("Para liberar um domínio, confira o que ele serve e acrescente em fontes_permitidas.dominios no filter.yaml.")
     return 0
@@ -419,13 +461,15 @@ def main():
         # só os bloqueios saem; links diretos continuam precisando estar em fontes_permitidas
         print("aviso: --sem-filtro: bloqueios do filter.yaml ignorados (links diretos ainda precisam de fontes_permitidas)",
               file=sys.stderr)
-        filt = {"fontes_permitidas": filt.get("fontes_permitidas") or {}}
+        filt = {"fontes_permitidas": filt.get("fontes_permitidas") or {}, "_sem_filtro": True}
     descs = dict(catalog.get("apps_descripciones") or {})
     descs.update(filt.get("descricoes_pt") or {})
     dedupe = filt.get("tirar_duplicados_da_loja_padrao", False) and not args.manter_duplicados
     default_repos, default_names = default_store_index() if dedupe else (set(), set())
 
     entries = collect(catalog)
+    if filt.get("permitir_links_do_catalogo"):
+        filt["_auto_hosts"] = register_catalog_sources(auto_sources_path(args.filtro), args.catalogo, entries)
     if args.fontes:
         return list_sources(entries, filt)
     known = {n for n, _, _ in entries}

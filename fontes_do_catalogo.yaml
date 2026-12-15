@@ -1,0 +1,17 @@
+# Gerado pelo oqb-to-kefir: domínios de links diretos achados nos catálogos.
+# Valem como permitidos só com o filtro ligado (permitir_links_do_catalogo: true), e os bloqueios
+# do filter.yaml têm prioridade. Com --sem-filtro não valem: para isso, copie o domínio para
+# fontes_permitidas.dominios no filter.yaml. Pode apagar uma linha para descadastrar.
+dominios:
+  git.nextendo.network:
+    catalogos:
+    - https://raw.githubusercontent.com/ohquebacan/OQB-HATS-PACK/main/nx-links.json
+    exemplos:
+    - Prelude (Nextendo Network)
+  pub-b56ab034fab943febb4e39eb1d5d4ca0.r2.dev:
+    catalogos:
+    - https://raw.githubusercontent.com/ohquebacan/OQB-HATS-PACK/main/nx-links.json
+    exemplos:
+    - Pokémon Infinite Fusion (PARTE 1)
+    - Pokémon Infinite Fusion (PARTE 2)
+    - Shank 2

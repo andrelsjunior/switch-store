@@ -72,8 +72,11 @@ python3 tools/oqb_to_kefir.py <url-ou-arquivo.json> [--filtro filter.yaml] [--sa
 
 Fontes aceitas: releases do **GitHub**, **GitLab** e **Codeberg** (versão = tag da release). Links
 diretos (`https://site/app.zip`) só entram se o domínio ou o app estiver em `fontes_permitidas` no
-`filter.yaml`; a versão vem do `ETag`/`Last-Modified` do servidor ou do hash do arquivo. Isso vale
-também com `--sem-filtro`: o catálogo não libera os próprios links. Em `fontes_permitidas.apps` dá
+`filter.yaml`; a versão vem do `ETag`/`Last-Modified` do servidor ou do hash do arquivo. Com
+`permitir_links_do_catalogo: true` (padrão), os domínios de links diretos de cada catálogo são cadastrados
+sozinhos em `fontes_do_catalogo.yaml` e valem como permitidos, mas os bloqueios do `filter.yaml` têm
+prioridade. Com `--sem-filtro` esse cadastro automático não vale (não há bloqueio para ter prioridade):
+só entram os domínios listados à mão em `fontes_permitidas`. Em `fontes_permitidas.apps` dá
 para acrescentar apps que não estão no catálogo.
 
 Para cada app ele baixa a release, monta o zip no layout do cartão (com `manifest.install` e

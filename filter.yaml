@@ -28,10 +28,14 @@ nomes_bloqueados:
   "(?i)^chiaki$": substituído pelo Akira (chiaki-ng), que está na loja padrão
   "(?i)nexvyn": tem loja própria de apps e jogos que não dá para conferir
 
-# Links que não são releases do GitHub, GitLab ou Codeberg (link direto para um .zip/.nro) só entram se
-# estiverem aqui. Vale também com --sem-filtro. Para ver quais domínios um catálogo usa:
+# Links que não são releases do GitHub, GitLab ou Codeberg (link direto para um .zip/.nro).
+# Com permitir_links_do_catalogo: true, os links diretos do próprio catálogo entram desde que passem por
+# todos os bloqueios acima (os bloqueios têm prioridade). Isso só vale com o filtro ligado: com
+# --sem-filtro, só entram os domínios/apps listados à mão em fontes_permitidas.
+# Para ver quais domínios um catálogo usa e quantos caem nos bloqueios:
 #   oqb-to-kefir <catálogo> --fontes
-# Confira o que o domínio serve antes de liberar: o catálogo não decide isso sozinho.
+permitir_links_do_catalogo: true
+
 fontes_permitidas:
   dominios: []
   #   - switch.cdn.fortheusers.org
