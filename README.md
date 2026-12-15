@@ -13,6 +13,19 @@ Crie (ou edite) no cartão o arquivo `/config/kefir/appstore_sources.txt` com a 
 https://raw.githubusercontent.com/andrelsjunior/switch-store/loja/store
 ```
 
+Ou, com o Switch ligado no PC e o MTP aberto no Kefir Hub, pelo WSL:
+
+```
+shop-install https://github.com/andrelsjunior/switch-store
+shop-install --list                 # lojas que estão no Switch
+shop-install --remove <link>        # tira uma loja
+shop-install --dry-run <link>       # só mostra o que faria
+```
+
+`shop-install` aceita o link do repositório (acha a branch e o `repo.json` sozinho), confere que a loja
+responde, acrescenta a linha no arquivo do cartão sem apagar as outras e confere lendo de volta.
+Instalar o comando: `ln -s "$PWD/tools/shop_install.py" ~/.local/bin/shop-install`.
+
 Reabra o Kefir Hub. Os apps aparecem em **Tools → Software → Homebrew App Store**, junto com os da loja padrão.
 
 ## Gerar e publicar
