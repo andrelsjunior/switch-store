@@ -12,6 +12,11 @@ categorias_bloqueadas:
 donos_bloqueados:
   ohquebacan: rebuild do OQB, não é a fonte oficial
 
+# Domínios cujos links saem, em qualquer seção e com qualquer nome.  domínio: motivo
+dominios_bloqueados:
+  pub-b56ab034fab943febb4e39eb1d5d4ca0.r2.dev: servidor do OQB com jogos comerciais completos
+  git.nextendo.network: Nextendo Network fechou por DMCA
+
 # Regex sobre o nome do app.  regex: motivo
 nomes_bloqueados:
   "(?i)stremio|stremnx|switchstream|thugtv|anipm|xuper": streaming de filmes, séries e anime sem licença

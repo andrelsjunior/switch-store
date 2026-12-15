@@ -11,7 +11,13 @@ dominios:
   pub-b56ab034fab943febb4e39eb1d5d4ca0.r2.dev:
     catalogos:
     - https://raw.githubusercontent.com/ohquebacan/OQB-HATS-PACK/main/nx-links.json
+    - catalogo.json
     exemplos:
     - Pokémon Infinite Fusion (PARTE 1)
     - Pokémon Infinite Fusion (PARTE 2)
     - Shank 2
+  switch.cdn.fortheusers.org:
+    catalogos:
+    - catalogo.json
+    exemplos:
+    - 100 Boxes (link direto)

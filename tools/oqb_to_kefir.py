@@ -194,6 +194,11 @@ def blocked_reason(name, link, group, filt):
         if re.search(rx, name):
             return why
     src = parse_link(link)
+    host = (urllib.parse.urlparse(link).hostname or "").lower()
+    for dom, why in (filt.get("dominios_bloqueados") or {}).items():
+        d = dom.lower().lstrip(".")
+        if host == d or host.endswith("." + d):
+            return why
     if src["kind"] == "direct" and not direct_allowed(name, src, filt):
         return "link direto fora de GitHub/GitLab/Codeberg e não permitido (veja fontes_permitidas no filter.yaml)"
     if src["owner"].lower() in {k.lower() for k in (filt.get("donos_bloqueados") or {})}:
