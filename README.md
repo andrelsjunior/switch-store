@@ -5,28 +5,45 @@ Ela é gerada a partir de um catálogo no formato AIO/OQB (`nx-links.json`), fil
 homebrew livres baixados da release oficial de cada autor. Ports de jogos comerciais, lojas e
 instaladores de jogos, streaming sem licença e pacotes com BIOS ficam de fora.
 
-## Usar no Switch
+## Usar no Switch (loja servida pelo PC, sem GitHub)
 
-Crie (ou edite) no cartão o arquivo `/config/kefir/appstore_sources.txt` com a linha:
-
-```
-https://raw.githubusercontent.com/andrelsjunior/switch-store/loja/store
-```
-
-Ou, com o Switch ligado no PC e o MTP aberto no Kefir Hub, pelo WSL:
+Com o Switch ligado no PC por cabo e o MTP aberto no Kefir Hub, no WSL:
 
 ```
-shop-install https://github.com/andrelsjunior/switch-store
-shop-install --list                 # lojas que estão no Switch
-shop-install --remove <link>        # tira uma loja
-shop-install --dry-run <link>       # só mostra o que faria
+shop-install <link-do-catálogo>     # ex.: https://github.com/ohquebacan/OQB-HATS-PACK
 ```
 
-`shop-install` aceita o link do repositório (acha a branch e o `repo.json` sozinho), confere que a loja
-responde, acrescenta a linha no arquivo do cartão sem apagar as outras e confere lendo de volta.
-Instalar o comando: `ln -s "$PWD/tools/shop_install.py" ~/.local/bin/shop-install`.
+O que acontece:
 
-Reabra o Kefir Hub. Os apps aparecem em **Tools → Software → Homebrew App Store**, junto com os da loja padrão.
+1. acha o catálogo (`nx-links.json`, formato AIO/OQB) no link, mesmo que seja só o repositório;
+2. converte e filtra (`filter.yaml`) numa loja local em `~/switch-store/lojas/<nome>`; nas próximas
+   vezes só baixa os apps que mudaram de versão;
+3. liga o servidor (`shop-serve`) escondido e faz ele subir junto com o Windows; ao subir e a cada
+   24 h ele reatualiza as lojas a partir dos catálogos;
+4. grava `http://<ip-atual-do-pc>:8787/<nome>` em `/config/kefir/appstore_sources.txt` no cartão,
+   trocando o endereço antigo se o IP do PC mudou.
+
+Depois, no Switch: feche e abra o Kefir Hub, **Tools → Software → Homebrew App Store**.
+A loja só abre com o PC ligado. Fixe o IP do PC no roteador para não precisar repetir o `shop-install`.
+
+| Comando | O que faz |
+|---|---|
+| `shop-install <link>` | adiciona/atualiza a loja (catálogo ou loja pronta com `repo.json`) |
+| `shop-install <link> --sem-filtro` | converte o catálogo sem o `filter.yaml` |
+| `shop-install --list` / `--remove <link>` / `--dry-run <link>` | lojas no Switch / tirar / simular |
+| `shop-on` | liga o servidor e põe na inicialização do Windows |
+| `shop-off` | para o servidor e tira da inicialização (`--firewall` também remove a regra do firewall) |
+| `shop-status` | servidor, inicialização, firewall, lojas e fim do log |
+
+Uma vez só (já feito neste PC): regra no firewall do Hyper-V liberando a porta 8787 para o WSL:
+`New-NetFirewallHyperVRule -Name shop-serve-8787 -DisplayName "shop-serve (loja do Switch)" -Direction Inbound -VMCreatorId "{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}" -Protocol TCP -LocalPorts 8787 -Action Allow` (PowerShell como administrador).
+
+Log do servidor: `~/.local/state/shop-serve.log`.
+
+### Loja pronta no GitHub
+
+`shop-install` também aceita uma loja já publicada (com `repo.json`), como esta:
+`shop-install https://github.com/andrelsjunior/switch-store` (usa a internet, não o PC).
 
 ## Gerar e publicar
 
@@ -55,4 +72,8 @@ python3 tools/oqb_to_kefir.py <url-ou-arquivo.json> [--filtro filter.yaml] [--sa
 Para cada app ele baixa a release, monta o zip no layout do cartão (com `manifest.install` e
 `info.json`, como o Kefir Hub espera) e tira o ícone de dentro do `.nro`.
 
-Dependências: Python 3, Pillow e PyYAML (só quando há filtro).
+Dependências: Python 3, Pillow e PyYAML (só quando há filtro). Usa o login do `gh` para a API do
+GitHub (sem ele, só 60 consultas por hora).
+
+Instalar os comandos: `for c in shop-on shop-off shop-status; do ln -sf "$PWD/tools/shop_ctl.py" ~/.local/bin/$c; done`,
+e `tools/shop_install.py` → `shop-install`, `tools/shop_serve.py` → `shop-serve`, `tools/oqb_to_kefir.py` → `oqb-to-kefir`.

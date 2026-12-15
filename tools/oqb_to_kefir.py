@@ -42,9 +42,34 @@ UA = {"User-Agent": "switch-store-builder"}
 
 # ---------------------------------------------------------------- rede
 
+_TOKEN = None
+
+
+def github_token():
+    """GITHUB_TOKEN, ou o login do gh se houver: sem token a API do GitHub só deixa 60 consultas por hora."""
+    global _TOKEN
+    if _TOKEN is None:
+        _TOKEN = os.environ.get("GITHUB_TOKEN", "")
+        if not _TOKEN:
+            import subprocess
+            envs = [None]
+            personal = os.path.expanduser("~/.config/gh-personal")
+            if os.path.isdir(personal):  # rodando escondido (sem o shell do usuário) o gh não acha o login
+                envs.append(dict(os.environ, GH_CONFIG_DIR=personal))
+            for env in envs:
+                try:
+                    _TOKEN = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True,
+                                            timeout=10, env=env).stdout.strip()
+                except (OSError, subprocess.SubprocessError):
+                    _TOKEN = ""
+                if _TOKEN:
+                    break
+    return _TOKEN
+
+
 def fetch(url, binary=False):
     req = urllib.request.Request(url, headers=dict(UA))
-    token = os.environ.get("GITHUB_TOKEN")
+    token = github_token()
     if token and "api.github.com" in url:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=120) as r:
@@ -195,17 +220,25 @@ def build_zip(asset_name, data, install_dir, info):
     return out.getvalue(), extracted, binary, manifest, icon
 
 
-def build_package(app, out_dir, base_download, descs):
+def build_package(app, out_dir, base_download, descs, previous=None):
     owner, repo = app["repo"].split("/")
     api = f"https://api.github.com/repos/{owner}/{repo}/releases/"
     release = fetch(api + (f"tags/{urllib.parse.quote(app['tag'])}" if app.get("tag") else "latest"))
     tag = release.get("tag_name", "")
+    name = app["name"]
+    old = (previous or {}).get(name)
+    if old and old.get("version") == tag and os.path.exists(os.path.join(out_dir, "zips", f"{name}.zip")):
+        old = dict(old)  # mesma versão: reaproveita o zip, só atualiza textos e o link
+        old.update(category=app["category"], title=app["title"])
+        old.pop("download", None)
+        if base_download:
+            old["download"] = f"{base_download.rstrip('/')}/{name}.zip"
+        return old, -1
     rx = re.compile(app["asset"])
     asset = next((a for a in release.get("assets", []) if rx.search(a["name"])), None)
     if not asset:
         raise RuntimeError(f"nenhum arquivo da release {tag} casa com {app['asset']!r}")
     data = fetch(asset["browser_download_url"], binary=True)
-    name = app["name"]
     info = {"version": tag, "name": name, "title": app["title"]}
     zbytes, extracted, binary, manifest, icon = build_zip(asset["name"], data, app["install_dir"], info)
 
@@ -222,7 +255,7 @@ def build_package(app, out_dir, base_download, descs):
 
     published = (release.get("published_at") or "")[:10]
     desc = descs.get(app["orig"], "")
-    return {
+    entry = {
         "category": app["category"],
         "name": name,
         "title": app["title"],
@@ -240,8 +273,10 @@ def build_package(app, out_dir, base_download, descs):
         "md5": hashlib.md5(zbytes).hexdigest(),
         "screens": 0,
         "app_dls": 0,
-        "download": f"{base_download.rstrip('/')}/{name}.zip",
-    }, len(zbytes)
+    }
+    if base_download:  # sem base, o Kefir Hub baixa de <loja>/zips/<nome>.zip
+        entry["download"] = f"{base_download.rstrip('/')}/{name}.zip"
+    return entry, len(zbytes)
 
 
 # ---------------------------------------------------------------- principal
@@ -252,7 +287,8 @@ def main():
     ap.add_argument("--filtro", default=os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "filter.yaml"),
                     help="YAML com os filtros; se o arquivo não existir, converte tudo sem filtrar")
     ap.add_argument("--saida", default="store")
-    ap.add_argument("--base-download", default="https://github.com/andrelsjunior/switch-store/releases/download/store")
+    ap.add_argument("--base-download", default="",
+                    help="endereço onde ficam os zips (ex.: assets de uma release); vazio = <loja>/zips/")
     ap.add_argument("--sem-filtro", action="store_true",
                     help="ignora o filter.yaml e converte o catálogo inteiro (só links de release do GitHub)")
     ap.add_argument("--manter-duplicados", action="store_true", help="não tira o que já está na loja padrão")
@@ -318,15 +354,25 @@ def main():
         return 0
 
     os.makedirs(args.saida, exist_ok=True)
+    try:
+        with open(os.path.join(args.saida, "repo.json"), encoding="utf-8") as f:
+            previous = {e["name"]: e for e in json.load(f).get("packages", [])}
+    except (OSError, ValueError):
+        previous = {}
     packages, failed = [], []
     for a in keep:
         try:
-            entry, size = build_package(a, args.saida, args.base_download, descs)
+            entry, size = build_package(a, args.saida, args.base_download, descs, previous)
             packages.append(entry)
+            if size < 0:
+                print(f"  = {a['name']}: {entry['version']} (sem mudança)")
+                continue
             print(f"  ok {a['name']}: {entry['version']} ({size // 1024} KB){'' if os.path.exists(os.path.join(args.saida, 'packages', a['name'], 'icon.png')) else ' sem ícone'}")
         except Exception as e:  # um app quebrado não derruba a loja
             failed.append((a["orig"], str(e)))
             print(f"  FALHOU {a['name']}: {e}", file=sys.stderr)
+            if a["name"] in previous:  # mantém a versão anterior em vez de sumir com o app
+                packages.append(previous[a["name"]])
     with open(os.path.join(args.saida, "repo.json"), "w", encoding="utf-8") as f:
         json.dump({"packages": packages}, f, ensure_ascii=False, indent=1)
     print(f"{len(packages)} apps -> {args.saida}/repo.json; {len(failed)} falharam")

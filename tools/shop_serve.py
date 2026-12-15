@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""shop-serve: serve a loja do Kefir Hub direto do PC, pela rede de casa, sem GitHub.
+"""shop-serve: serve as lojas do Kefir Hub direto do PC, pela rede de casa, sem GitHub.
 
-    shop-serve [--pasta ~/switch-store/store] [--porta 8787]
+    shop-serve [--porta 8787] [--atualizar]
 
-O Switch e o PC precisam estar na mesma rede. Enquanto o comando roda, a loja fica em
-http://<ip-do-pc>:<porta>; aponte o Switch para ela uma vez com:
+Serve ~/switch-store/lojas/: cada loja é uma pasta (repo.json, packages/, zips/) e fica em
+http://<ip-do-pc>:<porta>/<nome-da-loja>. Normalmente quem chama é o shop-install / shop-on, que
+deixam o servidor rodando escondido e subindo junto com o Windows.
 
-    shop-install http://<ip-do-pc>:<porta>
+--atualizar: ao subir, e depois a cada 24 h, regenera cada loja a partir do catálogo de origem
+(lojas/catalogos.json). Só baixa apps que mudaram de versão.
 
-A pasta é a que o oqb-to-kefir gera (repo.json, packages/, zips/). O repo.json é servido sem o
-campo "download" (que aponta para o GitHub): assim o Kefir Hub baixa cada app de /zips/<nome>.zip
-deste mesmo servidor.
+O repo.json é servido sem o campo "download", para o Kefir Hub baixar os zips deste servidor.
 """
 import argparse
 import functools
@@ -18,7 +18,15 @@ import http.server
 import json
 import os
 import socket
+import subprocess
 import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.realpath(os.path.join(HERE, "..", "lojas"))
+CATALOGS = os.path.join(ROOT, "catalogos.json")
+PORT = 8787
 
 
 def lan_ip():
@@ -32,26 +40,61 @@ def lan_ip():
         s.close()
 
 
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def load_catalogs():
+    try:
+        with open(CATALOGS, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def refresh_all():
+    for slug, cfg in load_catalogs().items():
+        cmd = [sys.executable, os.path.join(HERE, "oqb_to_kefir.py"), cfg["url"], "--saida", os.path.join(ROOT, slug)]
+        if cfg.get("sem_filtro"):
+            cmd.append("--sem-filtro")
+        log(f"atualizando {slug} ...")
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        last = (r.stdout.strip().splitlines() or ["(sem saída)"])[-1]
+        log(f"{slug}: {last}" + (f" | erro: {r.stderr.strip()[-300:]}" if r.returncode else ""))
+
+
+def refresher():
+    while True:
+        try:
+            refresh_all()
+        except Exception as e:  # o servidor continua mesmo se a atualização falhar
+            log(f"atualização falhou: {e}")
+        time.sleep(24 * 3600)
+
+
 class StoreHandler(http.server.SimpleHTTPRequestHandler):
+    def _is_repo(self):
+        return self.path.split("?", 1)[0].rstrip("/").endswith("/repo.json")
+
     def do_GET(self):
-        if self.path.split("?", 1)[0].rstrip("/") == "/repo.json":
-            return self.send_repo()
-        return super().do_GET()
+        return self.send_repo() if self._is_repo() else super().do_GET()
 
     def do_HEAD(self):
-        if self.path.split("?", 1)[0].rstrip("/") == "/repo.json":
-            return self.send_repo(body=False)
-        return super().do_HEAD()
+        return self.send_repo(body=False) if self._is_repo() else super().do_HEAD()
 
     def send_repo(self, body=True):
+        path = self.translate_path(self.path.split("?", 1)[0])
         try:
-            with open(os.path.join(self.directory, "repo.json"), encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 repo = json.load(f)
-        except (OSError, ValueError) as e:
+        except OSError:
+            self.send_error(404)
+            return
+        except ValueError as e:
             self.send_error(500, f"repo.json ilegível: {e}")
             return
         for p in repo.get("packages", []):
-            p.pop("download", None)  # baixa de /zips deste servidor, não do GitHub
+            p.pop("download", None)  # baixa de <loja>/zips deste servidor
         data = json.dumps(repo, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -61,36 +104,30 @@ class StoreHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(data)
 
     def log_message(self, fmt, *args):
-        sys.stderr.write(f"{self.client_address[0]} {fmt % args}\n")
+        log(f"{self.client_address[0]} {fmt % args}")
 
 
 def main():
-    here = os.path.dirname(os.path.realpath(__file__))
     ap = argparse.ArgumentParser(prog="shop-serve", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pasta", default=os.path.join(here, "..", "store"), help="pasta da loja (com repo.json)")
-    ap.add_argument("--porta", type=int, default=8787)
+    ap.add_argument("--porta", type=int, default=PORT)
+    ap.add_argument("--atualizar", action="store_true", help="regenera as lojas ao subir e a cada 24 h")
     args = ap.parse_args()
 
-    folder = os.path.realpath(args.pasta)
-    if not os.path.exists(os.path.join(folder, "repo.json")):
-        sys.exit(f"erro: {folder}/repo.json não existe. Gere a loja antes com oqb-to-kefir.")
-    if not os.path.isdir(os.path.join(folder, "zips")):
-        sys.exit(f"erro: {folder}/zips não existe. Gere a loja antes com oqb-to-kefir.")
-    with open(os.path.join(folder, "repo.json"), encoding="utf-8") as f:
-        count = len(json.load(f).get("packages", []))
-
-    handler = functools.partial(StoreHandler, directory=folder)
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", args.porta), handler)
-    url = f"http://{lan_ip()}:{args.porta}"
-    print(f"Loja com {count} apps servida de {folder}")
-    print(f"Endereço: {url}")
-    print(f"Na primeira vez, aponte o Switch para ela:  shop-install {url}")
-    print("Ctrl+C para parar.")
+    os.makedirs(ROOT, exist_ok=True)
+    handler = functools.partial(StoreHandler, directory=ROOT)
+    try:
+        server = http.server.ThreadingHTTPServer(("0.0.0.0", args.porta), handler)
+    except OSError as e:
+        sys.exit(f"erro: a porta {args.porta} já está em uso ({e}). Já há um shop-serve rodando? Veja shop-status.")
+    lojas = sorted(load_catalogs()) or sorted(d for d in os.listdir(ROOT) if os.path.isfile(os.path.join(ROOT, d, "repo.json")))
+    log(f"servindo {ROOT} em http://{lan_ip()}:{args.porta}/ ({len(lojas)} loja(s): {', '.join(lojas) or 'nenhuma'})")
+    if args.atualizar:
+        threading.Thread(target=refresher, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nparado")
+        log("parado")
     return 0
 
 

@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""shop-install: adiciona uma loja do Kefir Hub no Switch conectado por MTP.
+"""shop-install: coloca uma loja no Kefir Hub do Switch conectado por MTP.
 
-    shop-install <link>            adiciona a loja (link do GitHub ou endereço da loja)
-    shop-install --remove <link>   tira a loja
-    shop-install --list            mostra as lojas que estão no Switch
-    shop-install --dry-run <link>  só mostra o que faria
+    shop-install <link>               adiciona a loja
+    shop-install <link> --sem-filtro  catálogo convertido sem o filter.yaml
+    shop-install --remove <link>      tira a loja
+    shop-install --list               mostra as lojas que estão no Switch
+    shop-install --dry-run <link>     só mostra o que faria
 
-Links aceitos:
-    https://github.com/<dono>/<repo>                     (acha a branch padrão e onde está o repo.json)
-    https://github.com/<dono>/<repo>/tree/<branch>/<pasta>
-    https://raw.githubusercontent.com/<dono>/<repo>/<branch>/<pasta>[/repo.json]
-    qualquer https://... que sirva <endereço>/repo.json
+O link pode ser:
+  * um CATÁLOGO no formato AIO/OQB (nx-links.json), ou o repositório do GitHub que tem um:
+    ele é convertido e filtrado numa loja local (~/switch-store/lojas/<nome>), servida pelo PC
+    (shop-serve, liga sozinho e sobe com o Windows; desligar: shop-off) e o Switch recebe
+    http://<ip-atual-do-pc>:8787/<nome>. Se o IP mudou, o endereço antigo é trocado.
+    O servidor reatualiza a loja a partir do catálogo ao subir e a cada 24 h.
+  * uma LOJA pronta (com repo.json): https://github.com/<dono>/<repo>[/tree/<branch>/<pasta>],
+    https://raw.githubusercontent.com/... ou qualquer https://... que sirva <endereço>/repo.json.
 
 O Switch precisa estar com o MTP aberto (no Kefir Hub) e ligado no PC por cabo.
 A loja vai para /config/kefir/appstore_sources.txt, uma por linha, sem apagar as outras.
@@ -36,6 +40,11 @@ UA = {"User-Agent": "shop-install"}
 
 def http_get(url):
     req = urllib.request.Request(url, headers=UA)
+    if "api.github.com" in url:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        from oqb_to_kefir import github_token  # login do gh: sem ele a API só deixa 60 consultas/hora
+        if github_token():
+            req.add_header("Authorization", f"Bearer {github_token()}")
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.read()
 
@@ -51,6 +60,54 @@ def is_store(base):
     except (urllib.error.URLError, ValueError, OSError):
         return False
     return isinstance(data, dict) and isinstance(data.get("packages"), list)
+
+
+def is_catalog(data):
+    """Catálogo AIO/OQB: seções apps* com nome -> link."""
+    return isinstance(data, dict) and any(
+        k.startswith("apps") and isinstance(v, dict) and any(isinstance(x, str) and x.startswith("http") for x in v.values())
+        for k, v in data.items())
+
+
+def fetch_json(url):
+    try:
+        return json.loads(http_get(url))
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+
+
+def to_raw(link):
+    m = re.match(r"^https://github\.com/([^/]+)/([^/]+)/(?:blob|raw)/([^/]+)/(.+)$", link)
+    return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{m.group(3)}/{m.group(4)}" if m else link
+
+
+def find_catalog(link):
+    """URL de um catálogo AIO/OQB a partir do link (arquivo .json direto ou repositório do GitHub), ou None."""
+    link = to_raw(link.strip().rstrip("/"))
+    if link.endswith(".json"):
+        return link if is_catalog(fetch_json(link)) else None
+    m = re.match(r"^https://github\.com/([^/]+)/([^/]+?)(?:\.git)?(?:/tree/([^/]+))?$", link)
+    if not m:
+        return None
+    owner, repo, branch = m.groups()
+    try:
+        branch = branch or gh_api(f"repos/{owner}/{repo}")["default_branch"]
+        tree = gh_api(f"repos/{owner}/{repo}/git/trees/{branch}?recursive=1")["tree"]
+    except Exception:
+        return None
+    jsons = [t["path"] for t in tree if t["path"].endswith(".json") and not t["path"].endswith("repo.json")]
+    jsons.sort(key=lambda p: (os.path.basename(p) != "nx-links.json", p.count("/"), p))
+    for path in jsons[:15]:
+        url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"
+        if is_catalog(fetch_json(url)):
+            return url
+    return None
+
+
+def catalog_slug(url):
+    m = re.match(r"^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/", url)
+    base = f"{m.group(1)}-{m.group(2)}" if m else re.sub(r"^https?://", "", url).rsplit(".json", 1)[0]
+    return re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
 
 
 def resolve_store(link):
@@ -188,6 +245,38 @@ def store_lines(lines):
     return [l.split("#", 1)[0].strip().rstrip("/") for l in lines if l.split("#", 1)[0].strip()]
 
 
+# ------------------------------------------------------------------ loja local (catálogo)
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import shop_ctl as ctl  # noqa: E402
+from shop_serve import load_catalogs  # noqa: E402
+ctl.load_catalogs = load_catalogs
+
+
+def save_catalogs(cats):
+    os.makedirs(ctl.ROOT, exist_ok=True)
+    with open(ctl.CATALOGS, "w", encoding="utf-8") as f:
+        json.dump(cats, f, ensure_ascii=False, indent=1)
+
+
+def build_local_store(catalog, slug, sem_filtro):
+    out = os.path.join(ctl.ROOT, slug)
+    cmd = [sys.executable, os.path.join(os.path.dirname(os.path.realpath(__file__)), "oqb_to_kefir.py"),
+           catalog, "--saida", out]
+    if sem_filtro:
+        cmd.append("--sem-filtro")
+    print(f"Convertendo em {out} (só baixa o que mudou) ...")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    lines = r.stdout.strip().splitlines()
+    summary = [l for l in lines if l.startswith("== ") or "apps ->" in l]
+    print("\n".join("  " + l for l in summary))
+    if r.returncode != 0 or not os.path.exists(os.path.join(out, "repo.json")):
+        sys.exit("erro na conversão:\n" + (r.stderr.strip()[-1500:] or "\n".join(lines[-20:])))
+    cats = load_catalogs()
+    cats[slug] = {"url": catalog, "sem_filtro": bool(sem_filtro)}
+    save_catalogs(cats)
+
+
 # ------------------------------------------------------------------ principal
 
 def main():
@@ -197,6 +286,7 @@ def main():
     ap.add_argument("--remove", action="store_true", help="tira a loja do Switch")
     ap.add_argument("--list", action="store_true", help="lista as lojas que estão no Switch")
     ap.add_argument("--dry-run", action="store_true", help="só mostra o que faria, sem gravar no Switch")
+    ap.add_argument("--sem-filtro", action="store_true", help="catálogo: converte sem o filter.yaml")
     args = ap.parse_args()
 
     if args.list:
@@ -212,7 +302,29 @@ def main():
     if not args.link:
         ap.error("informe o link da loja (ou use --list)")
 
-    if args.remove:
+    catalog = None if is_store(re.sub(r"/repo\.json$", "", args.link.strip().rstrip("/"))) else find_catalog(args.link)
+    local_suffix = None  # catálogo: linhas que terminam em :8787/<nome> são desta loja, com qualquer IP
+    if catalog:
+        slug = catalog_slug(catalog)
+        local_suffix = f":{ctl.PORT}/{slug}"
+        target = f"http://{ctl.lan_ip()}:{ctl.PORT}/{slug}"
+        if args.remove:
+            cats = ctl.load_catalogs() if hasattr(ctl, "load_catalogs") else {}
+            if cats.pop(slug, None) is not None:
+                save_catalogs(cats)
+                print(f"Catálogo {slug} tirado do servidor (os arquivos ficam em {os.path.join(ctl.ROOT, slug)}).")
+        else:
+            print(f"Catálogo encontrado: {catalog}")
+            if args.dry_run:
+                print(f"[dry-run] iria converter em {os.path.join(ctl.ROOT, slug)}, ligar o servidor e usar {target}")
+            else:
+                build_local_store(catalog, slug, args.sem_filtro)
+                if not ctl.start():
+                    sys.exit(f"erro: o servidor não respondeu; veja {ctl.LOG}")
+                if not is_store(target):
+                    sys.exit(f"erro: o servidor está no ar mas {target}/repo.json não responde")
+                print(f"Loja servida em {target}")
+    elif args.remove:
         target = args.link.strip().rstrip("/")
         target = re.sub(r"/repo\.json$", "", target)
         if target.startswith("https://github.com/"):
@@ -231,17 +343,25 @@ def main():
     existing = lines or []
     have = store_lines(existing)
 
+    def same_store(line):
+        url = line.split("#", 1)[0].strip().rstrip("/")
+        return url == target or (local_suffix is not None and url.endswith(local_suffix))
+
     if args.remove:
-        if target not in have:
+        if not any(same_store(l) for l in existing):
             print("Essa loja não está no Switch. Nada a fazer.")
             return 0
-        new = [l for l in existing if l.split("#", 1)[0].strip().rstrip("/") != target]
+        new = [l for l in existing if not same_store(l)]
         action = "tirar"
     else:
         if target in have:
-            print("Essa loja já está no Switch. Nada a fazer.")
+            print("Essa loja já está no Switch, com o endereço atual. Nada a mudar no cartão.")
             return 0
-        new = list(existing) if existing else ["# Lojas extras do Kefir Hub, uma por linha (shop-install)"]
+        old = [l.strip() for l in existing if same_store(l)]
+        if old:
+            print("Endereço antigo desta loja será trocado: " + ", ".join(old))
+        new = [l for l in existing if not same_store(l)] if existing else \
+            ["# Lojas extras do Kefir Hub, uma por linha (shop-install)"]
         new.append(target)
         action = "adicionar"
 
