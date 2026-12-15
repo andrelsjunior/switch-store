@@ -68,6 +68,10 @@ def github_token():
 
 
 def fetch(url, binary=False):
+    if url.startswith("/"):  # arquivo local
+        with open(url, "rb") as f:
+            data = f.read()
+        return data if binary else json.loads(data)
     req = urllib.request.Request(url, headers=dict(UA))
     token = github_token()
     if token and "api.github.com" in url:
@@ -126,7 +130,10 @@ CB_LINK = re.compile(r"^https://codeberg\.org/([^/]+)/([^/]+)/releases/download/
 
 
 def parse_link(link):
-    """Fonte de um link de download: github / gitlab / codeberg (releases com versão) ou direct (link solto)."""
+    """Fonte de um link: github / gitlab / codeberg (releases com versão), local (arquivo no PC) ou direct (link solto)."""
+    if link.startswith("file://") or link.startswith("/") or link.startswith("~"):
+        path = os.path.expanduser(urllib.parse.unquote(link[7:]) if link.startswith("file://") else link)
+        return {"kind": "local", "id": path, "owner": "local", "tag": None, "asset": os.path.basename(path)}
     m = GH_LINK.match(link)
     if m:
         return {"kind": "github", "id": f"{m.group(1)}/{m.group(2)}", "owner": m.group(1),
@@ -145,6 +152,8 @@ def parse_link(link):
 
 
 def direct_allowed(name, src, filt):
+    if filt.get("_sem_filtro"):  # modo de desenvolvimento: tudo entra
+        return True
     host = src["owner"].lower()
     # domínios cadastrados automaticamente a partir dos catálogos (fontes_do_catalogo.yaml): valem só com o
     # filtro ligado, e os bloqueios vêm antes (blocked_reason), então têm prioridade sobre esta permissão
@@ -332,6 +341,12 @@ def get_release(src, tag):
         return {"tag": r.get("tag_name", ""), "body": r.get("body") or "", "published": (r.get("published_at") or "")[:10],
                 "assets": [{"name": a["name"], "url": a["browser_download_url"]} for a in r.get("assets", [])],
                 "page": f"https://codeberg.org/{sid}"}
+    if kind == "local":  # arquivo no PC (app em desenvolvimento): versão = data de modificação
+        if not os.path.exists(sid):
+            raise RuntimeError(f"arquivo local não existe: {sid}")
+        mtime = datetime.fromtimestamp(os.path.getmtime(sid))
+        return {"tag": mtime.strftime("dev-%Y.%m.%d-%H%M%S"), "body": "", "published": mtime.strftime("%Y-%m-%d"),
+                "assets": [{"name": src["asset"], "url": sid}], "page": "file://" + sid}
     # direct: sem release; a versão vem do ETag/Last-Modified (ou do hash do arquivo, depois de baixar)
     version = ""
     try:
@@ -464,9 +479,8 @@ def main():
     filt = load_filter(args.filtro)
     if args.sem_filtro:
         # só os bloqueios saem; links diretos continuam precisando estar em fontes_permitidas
-        print("aviso: --sem-filtro: bloqueios do filter.yaml ignorados (links diretos ainda precisam de fontes_permitidas)",
-              file=sys.stderr)
-        filt = {"fontes_permitidas": filt.get("fontes_permitidas") or {}, "_sem_filtro": True}
+        print("aviso: --sem-filtro: filter.yaml ignorado, todos os links entram (modo de desenvolvimento)", file=sys.stderr)
+        filt = {"_sem_filtro": True}
     descs = dict(catalog.get("apps_descripciones") or {})
     descs.update(filt.get("descricoes_pt") or {})
     dedupe = filt.get("tirar_duplicados_da_loja_padrao", False) and not args.manter_duplicados

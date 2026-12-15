@@ -114,7 +114,14 @@ def to_raw(link):
 
 
 def find_catalog(link):
-    """URL de um catálogo AIO/OQB a partir do link (arquivo .json direto ou repositório do GitHub), ou None."""
+    """URL (ou caminho local) de um catálogo AIO/OQB a partir do link: .json direto, arquivo no PC ou repositório do GitHub."""
+    local = os.path.expanduser(link[7:] if link.startswith("file://") else link)
+    if os.path.isfile(local):
+        try:
+            with open(local, encoding="utf-8") as f:
+                return os.path.abspath(local) if is_catalog(json.load(f)) else None
+        except (OSError, ValueError):
+            return None
     link = to_raw(link.strip().rstrip("/"))
     if link.endswith(".json"):
         return link if is_catalog(fetch_json(link)) else None
@@ -137,6 +144,8 @@ def find_catalog(link):
 
 
 def catalog_slug(url):
+    if url.startswith("/"):  # catálogo local: nome do arquivo
+        return re.sub(r"[^a-z0-9]+", "-", ("local-" + os.path.basename(url).rsplit(".json", 1)[0]).lower()).strip("-")
     m = re.match(r"^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/", url)
     base = f"{m.group(1)}-{m.group(2)}" if m else re.sub(r"^https?://", "", url).rsplit(".json", 1)[0]
     return re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
@@ -172,7 +181,7 @@ def resolve_store(link):
         sys.exit(f"erro: não achei um repo.json de loja em {link} (procurei em: {', '.join(candidates)})")
 
     if not re.match(r"^https?://", link):
-        sys.exit("erro: o link precisa começar com http:// ou https://")
+        sys.exit("erro: o link precisa começar com http:// ou https://, ou ser um arquivo .json de catálogo no PC")
     if not is_store(link):
         sys.exit(f"erro: {link}/repo.json não existe ou não é uma loja (precisa ter \"packages\")")
     return link, len(json.loads(http_get(link + "/repo.json"))["packages"])
@@ -372,7 +381,8 @@ def main():
         note(catalog)
     else:
         step("Procurando a loja ou o catálogo no link ...")
-        catalog = None if is_store(re.sub(r"/repo\.json$", "", link)) else find_catalog(link)
+        catalog = find_catalog(link) if (os.path.exists(os.path.expanduser(link)) or link.startswith("file://")) \
+            else (None if is_store(re.sub(r"/repo\.json$", "", link)) else find_catalog(link))
         if not catalog:
             steps(2)
             _STEP["n"] = 1

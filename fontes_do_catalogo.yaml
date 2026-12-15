@@ -12,6 +12,7 @@ dominios:
     catalogos:
     - https://raw.githubusercontent.com/ohquebacan/OQB-HATS-PACK/main/nx-links.json
     - catalogo.json
+    - dev.json
     exemplos:
     - Pokémon Infinite Fusion (PARTE 1)
     - Pokémon Infinite Fusion (PARTE 2)

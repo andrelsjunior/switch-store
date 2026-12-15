@@ -64,7 +64,7 @@ python3 tools/oqb_to_kefir.py <url-ou-arquivo.json> [--filtro filter.yaml] [--sa
 ```
 
 - `--so-relatorio`: só mostra o que entra e o que sai (com o motivo), sem baixar nada.
-- `--sem-filtro`: ignora os bloqueios do `filter.yaml`; links diretos continuam precisando de `fontes_permitidas`.
+- `--sem-filtro`: modo de desenvolvimento; ignora o `filter.yaml` inteiro e deixa entrar todos os links.
 - `--fontes`: lista os domínios de links diretos do catálogo e se estão liberados; não muda nada.
 - `--manter-duplicados`: não tira os apps que já estão na loja padrão do Kefir Hub.
 - O filtro fica em `filter.yaml` (categorias, donos e nomes bloqueados, ajustes por app).
@@ -75,8 +75,9 @@ diretos (`https://site/app.zip`) só entram se o domínio ou o app estiver em `f
 `filter.yaml`; a versão vem do `ETag`/`Last-Modified` do servidor ou do hash do arquivo. Com
 `permitir_links_do_catalogo: true` (padrão), os domínios de links diretos de cada catálogo são cadastrados
 sozinhos em `fontes_do_catalogo.yaml` e valem como permitidos, mas os bloqueios do `filter.yaml` têm
-prioridade. Com `--sem-filtro` esse cadastro automático não vale (não há bloqueio para ter prioridade):
-só entram os domínios listados à mão em `fontes_permitidas`. Em `fontes_permitidas.apps` dá
+prioridade. Com `--sem-filtro` (desenvolvimento) tudo entra.
+Arquivos locais também valem no catálogo: `/caminho/app.nro`, `~/app.zip` ou `file:///...`; a versão é a
+data de modificação, então cada nova compilação aparece como atualização. Em `fontes_permitidas.apps` dá
 para acrescentar apps que não estão no catálogo.
 
 Para cada app ele baixa a release, monta o zip no layout do cartão (com `manifest.install` e
