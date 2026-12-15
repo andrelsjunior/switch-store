@@ -3,7 +3,7 @@
 # zips como assets da release "store".
 #   ./publish.sh [url-do-catalogo]
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$(readlink -f "$0")")"
 CATALOGO="${1:-https://raw.githubusercontent.com/ohquebacan/OQB-HATS-PACK/main/nx-links.json}"
 REPO="andrelsjunior/switch-store"
 BRANCH="loja"
