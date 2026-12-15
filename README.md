@@ -30,6 +30,7 @@ A loja só abre com o PC ligado. Fixe o IP do PC no roteador para não precisar 
 |---|---|
 | `shop-install <link>` | adiciona/atualiza a loja (catálogo ou loja pronta com `repo.json`) |
 | `shop-install <link> --sem-filtro` | converte o catálogo sem o `filter.yaml` |
+| `shop-install <link> --atualizar` | reconverte mesmo se a loja foi atualizada há menos de 6 h |
 | `shop-install --list` / `--remove <link>` / `--dry-run <link>` | lojas no Switch / tirar / simular |
 | `shop-on` | liga o servidor e põe na inicialização do Windows |
 | `shop-off` | para o servidor e tira da inicialização (`--firewall` também remove a regra do firewall) |

@@ -136,11 +136,29 @@ def blocked_reason(name, link, group, filt):
 
 
 def default_store_index():
+    """Repos e nomes da loja padrão; a lista (grande) fica em cache por 24 h."""
+    import time
+    cache = os.path.expanduser("~/.cache/switch-store/fortheusers.json")
     try:
-        pkgs = fetch(FORTHEUSERS)["packages"]
+        if time.time() - os.path.getmtime(cache) < 24 * 3600:
+            with open(cache, encoding="utf-8") as f:
+                pkgs = json.load(f)["packages"]
+            return _index(pkgs)
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        data = fetch(FORTHEUSERS)
+        pkgs = data["packages"]
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        with open(cache, "w", encoding="utf-8") as f:
+            json.dump(data, f)
     except Exception as e:  # sem a loja padrão, não dá para tirar duplicados: segue sem
         print(f"aviso: não consegui ler a loja padrão ({e})", file=sys.stderr)
         return set(), set()
+    return _index(pkgs)
+
+
+def _index(pkgs):
     repos = set()
     for p in pkgs:
         m = re.match(r"https://github\.com/([^/]+/[^/#?]+)", p.get("url", ""))
@@ -359,20 +377,43 @@ def main():
             previous = {e["name"]: e for e in json.load(f).get("packages", [])}
     except (OSError, ValueError):
         previous = {}
-    packages, failed = [], []
-    for a in keep:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(a):
         try:
-            entry, size = build_package(a, args.saida, args.base_download, descs, previous)
-            packages.append(entry)
-            if size < 0:
-                print(f"  = {a['name']}: {entry['version']} (sem mudança)")
-                continue
-            print(f"  ok {a['name']}: {entry['version']} ({size // 1024} KB){'' if os.path.exists(os.path.join(args.saida, 'packages', a['name'], 'icon.png')) else ' sem ícone'}")
+            return a, build_package(a, args.saida, args.base_download, descs, previous), None
         except Exception as e:  # um app quebrado não derruba a loja
-            failed.append((a["orig"], str(e)))
-            print(f"  FALHOU {a['name']}: {e}", file=sys.stderr)
+            return a, None, e
+
+    from concurrent.futures import as_completed
+
+    packages, failed = [], []
+    results = {}
+    total = len(keep)
+    # consultas ao GitHub em paralelo (8 por vez); o progresso sai na ordem em que terminam,
+    # a loja fica na ordem do catálogo
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(one, a) for a in keep]
+        for done, fut in enumerate(as_completed(futures), 1):
+            a, res, err = fut.result()
+            results[a["name"]] = (res, err)
+            tag = f"[{done}/{total}]"
+            if err is not None:
+                print(f"  {tag} FALHOU {a['name']}: {err}", flush=True)
+            elif res[1] < 0:
+                print(f"  {tag} = {a['name']} {res[0]['version']} (sem mudança)", flush=True)
+            else:
+                icon = os.path.exists(os.path.join(args.saida, "packages", a["name"], "icon.png"))
+                print(f"  {tag} baixado {a['name']} {res[0]['version']} ({res[1] // 1024} KB)"
+                      f"{'' if icon else ' sem ícone'}", flush=True)
+    for a in keep:
+        res, err = results[a["name"]]
+        if err is not None:
+            failed.append((a["orig"], str(err)))
             if a["name"] in previous:  # mantém a versão anterior em vez de sumir com o app
                 packages.append(previous[a["name"]])
+            continue
+        packages.append(res[0])
     with open(os.path.join(args.saida, "repo.json"), "w", encoding="utf-8") as f:
         json.dump({"packages": packages}, f, ensure_ascii=False, indent=1)
     print(f"{len(packages)} apps -> {args.saida}/repo.json; {len(failed)} falharam")

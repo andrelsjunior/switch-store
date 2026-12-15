@@ -36,6 +36,38 @@ WIN_WORK = "/mnt/c/Users/Public/shop-install"  # pasta de troca entre WSL e Wind
 UA = {"User-Agent": "shop-install"}
 
 
+# ------------------------------------------------------------------ progresso
+
+import time as _time
+
+_T0 = _time.time()
+_STEP = {"n": 0, "total": 0, "t": _T0}
+
+
+def steps(total):
+    _STEP.update(n=0, total=total, t=_time.time())
+
+
+def step(msg):
+    now = _time.time()
+    if _STEP["n"]:
+        print(f"      ({now - _STEP['t']:.1f} s)", flush=True)
+    _STEP["n"] += 1
+    _STEP["t"] = now
+    print(f"[{_STEP['n']}/{_STEP['total']}] {msg}", flush=True)
+
+
+def note(msg):
+    print(f"      {msg}", flush=True)
+
+
+def finish(msg):
+    now = _time.time()
+    if _STEP["n"]:
+        print(f"      ({now - _STEP['t']:.1f} s)", flush=True)
+    print(f"✔ {msg}  [total {now - _T0:.1f} s]", flush=True)
+
+
 # ------------------------------------------------------------------ link -> endereço da loja
 
 def http_get(url):
@@ -223,6 +255,7 @@ def run_ps(body, mode):
 
 def read_sources():
     """Linhas atuais do arquivo no Switch ([] se ele não existe)."""
+    note("lendo o cartão pelo MTP ...")
     out = run_ps(PS_READ, "read")
     if "SEM_ARQUIVO" in out:
         return None
@@ -234,8 +267,9 @@ def write_sources(lines):
     os.makedirs(os.path.join(WIN_WORK, "novo"), exist_ok=True)
     with open(os.path.join(WIN_WORK, "novo", SOURCES_FILE), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines).rstrip("\n") + "\n")
+    note("gravando ...")
     run_ps(PS_WRITE, "write")
-    # confere lendo de volta
+    note("conferindo ...")
     back = read_sources() or []
     if [l.strip() for l in back] != [l.strip() for l in lines]:
         sys.exit("erro: o arquivo gravado no Switch não confere com o esperado; rode shop-install --list")
@@ -259,21 +293,46 @@ def save_catalogs(cats):
         json.dump(cats, f, ensure_ascii=False, indent=1)
 
 
-def build_local_store(catalog, slug, sem_filtro):
+FRESH_HOURS = 6  # loja convertida há menos que isso não é refeita (o servidor reatualiza sozinho)
+
+
+def build_local_store(catalog, slug, sem_filtro, link, force=False):
     out = os.path.join(ctl.ROOT, slug)
-    cmd = [sys.executable, os.path.join(os.path.dirname(os.path.realpath(__file__)), "oqb_to_kefir.py"),
+    repo = os.path.join(out, "repo.json")
+    cats = load_catalogs()
+    prev = cats.get(slug, {})
+    same_filter = bool(prev.get("sem_filtro")) == bool(sem_filtro)
+    if not force and same_filter and os.path.exists(repo):
+        age = _time.time() - os.path.getmtime(repo)
+        if age < FRESH_HOURS * 3600:
+            note(f"atualizada há {int(age // 60)} min; pulando (force com --atualizar)")
+            cats[slug] = dict(prev, url=catalog, sem_filtro=bool(sem_filtro), link=link)
+            save_catalogs(cats)
+            return
+    cmd = [sys.executable, "-u", os.path.join(os.path.dirname(os.path.realpath(__file__)), "oqb_to_kefir.py"),
            catalog, "--saida", out]
     if sem_filtro:
         cmd.append("--sem-filtro")
-    print(f"Convertendo em {out} (só baixa o que mudou) ...")
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    lines = r.stdout.strip().splitlines()
-    summary = [l for l in lines if l.startswith("== ") or "apps ->" in l]
-    print("\n".join("  " + l for l in summary))
-    if r.returncode != 0 or not os.path.exists(os.path.join(out, "repo.json")):
-        sys.exit("erro na conversão:\n" + (r.stderr.strip()[-1500:] or "\n".join(lines[-20:])))
+    note(f"em {out} (só baixa o que mudou)")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    tail = []
+    for line in proc.stdout:
+        line = line.rstrip()
+        tail = (tail + [line])[-20:]
+        if line.startswith("  [") or line.startswith("== ") or "apps ->" in line:
+            # progresso de cada app em uma linha só, sobrescrita; o resto normal
+            if line.startswith("  [") and sys.stdout.isatty():
+                print("\r\033[K      " + line.strip()[:100], end="", flush=True)
+            else:
+                if sys.stdout.isatty():
+                    print("\r\033[K", end="")
+                print("      " + line.strip(), flush=True)
+    err = proc.stderr.read()
+    proc.wait()
+    if proc.returncode != 0 or not os.path.exists(repo):
+        sys.exit("erro na conversão:\n" + (err.strip()[-1500:] or "\n".join(tail)))
     cats = load_catalogs()
-    cats[slug] = {"url": catalog, "sem_filtro": bool(sem_filtro)}
+    cats[slug] = {"url": catalog, "sem_filtro": bool(sem_filtro), "link": link}
     save_catalogs(cats)
 
 
@@ -287,6 +346,7 @@ def main():
     ap.add_argument("--list", action="store_true", help="lista as lojas que estão no Switch")
     ap.add_argument("--dry-run", action="store_true", help="só mostra o que faria, sem gravar no Switch")
     ap.add_argument("--sem-filtro", action="store_true", help="catálogo: converte sem o filter.yaml")
+    ap.add_argument("--atualizar", action="store_true", help="catálogo: reconverte mesmo se foi atualizado há pouco")
     args = ap.parse_args()
 
     if args.list:
@@ -302,7 +362,20 @@ def main():
     if not args.link:
         ap.error("informe o link da loja (ou use --list)")
 
-    catalog = None if is_store(re.sub(r"/repo\.json$", "", args.link.strip().rstrip("/"))) else find_catalog(args.link)
+    link = args.link.strip().rstrip("/")
+    known = {c.get("link"): c["url"] for c in load_catalogs().values() if c.get("link")}
+    known.update({c["url"]: c["url"] for c in load_catalogs().values()})
+    steps(4 if not args.remove else 2)
+    if link in known:
+        step("Catálogo já conhecido")
+        catalog = known[link]
+        note(catalog)
+    else:
+        step("Procurando a loja ou o catálogo no link ...")
+        catalog = None if is_store(re.sub(r"/repo\.json$", "", link)) else find_catalog(link)
+        if not catalog:
+            steps(2)
+            _STEP["n"] = 1
     local_suffix = None  # catálogo: linhas que terminam em :8787/<nome> são desta loja, com qualquer IP
     if catalog:
         slug = catalog_slug(catalog)
@@ -314,16 +387,19 @@ def main():
                 save_catalogs(cats)
                 print(f"Catálogo {slug} tirado do servidor (os arquivos ficam em {os.path.join(ctl.ROOT, slug)}).")
         else:
-            print(f"Catálogo encontrado: {catalog}")
+            if link not in known:
+                note(f"catálogo: {catalog}")
             if args.dry_run:
-                print(f"[dry-run] iria converter em {os.path.join(ctl.ROOT, slug)}, ligar o servidor e usar {target}")
+                note(f"[dry-run] iria converter em {os.path.join(ctl.ROOT, slug)}, ligar o servidor e usar {target}")
             else:
-                build_local_store(catalog, slug, args.sem_filtro)
+                step("Atualizando a loja local ...")
+                build_local_store(catalog, slug, args.sem_filtro, link, force=args.atualizar)
+                step("Ligando o servidor ...")
                 if not ctl.start():
                     sys.exit(f"erro: o servidor não respondeu; veja {ctl.LOG}")
                 if not is_store(target):
                     sys.exit(f"erro: o servidor está no ar mas {target}/repo.json não responde")
-                print(f"Loja servida em {target}")
+                note(f"loja em {target}")
     elif args.remove:
         target = args.link.strip().rstrip("/")
         target = re.sub(r"/repo\.json$", "", target)
@@ -331,8 +407,9 @@ def main():
             target, _ = resolve_store(target)
     else:
         target, count = resolve_store(args.link)
-        print(f"Loja encontrada: {target} ({count} apps)")
+        note(f"loja pronta: {target} ({count} apps)")
 
+    step("Switch: cadastrando a loja ...")
     try:
         lines = read_sources()
     except SystemExit as e:
@@ -355,7 +432,7 @@ def main():
         action = "tirar"
     else:
         if target in have:
-            print("Essa loja já está no Switch, com o endereço atual. Nada a mudar no cartão.")
+            finish("A loja já está no Switch com o endereço atual. Nada a mudar no cartão.")
             return 0
         old = [l.strip() for l in existing if same_store(l)]
         if old:
@@ -372,10 +449,10 @@ def main():
 
     write_sources(new)
     if args.remove:
-        print("Loja tirada do Switch.")
+        finish("Loja tirada do Switch.")
     else:
-        print(f"Loja adicionada em /{'/'.join(SOURCES_DIR)}/{SOURCES_FILE}.")
-        print("No Switch: feche e abra o Kefir Hub, depois Tools → Software → Homebrew App Store.")
+        finish(f"Loja cadastrada em /{'/'.join(SOURCES_DIR)}/{SOURCES_FILE}.")
+        print("  No Switch: feche e abra o Kefir Hub → Tools → Software → Homebrew App Store.")
     return 0
 
 
