@@ -249,7 +249,7 @@ def build_package(app, out_dir, base_download, descs):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("catalogo", help="URL ou arquivo do nx-links.json")
-    ap.add_argument("--filtro", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "filter.yaml"),
+    ap.add_argument("--filtro", default=os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "filter.yaml"),
                     help="YAML com os filtros; se o arquivo não existir, converte tudo sem filtrar")
     ap.add_argument("--saida", default="store")
     ap.add_argument("--base-download", default="https://github.com/andrelsjunior/switch-store/releases/download/store")
