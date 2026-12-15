@@ -42,10 +42,11 @@ Reabra o Kefir Hub. Os apps aparecem em **Tools → Software → Homebrew App St
 
 ```
 python3 tools/oqb_to_kefir.py <url-ou-arquivo.json> [--filtro filter.yaml] [--saida store]
-                              [--base-download URL] [--manter-duplicados] [--so-relatorio]
+                              [--base-download URL] [--manter-duplicados] [--so-relatorio] [--sem-filtro]
 ```
 
 - `--so-relatorio`: só mostra o que entra e o que sai (com o motivo), sem baixar nada.
+- `--sem-filtro`: ignora o `filter.yaml` (mesmo efeito de não ter o arquivo).
 - `--manter-duplicados`: não tira os apps que já estão na loja padrão do Kefir Hub.
 - O filtro fica em `filter.yaml` (categorias, donos e nomes bloqueados, ajustes por app).
   **Sem o arquivo, o catálogo é convertido inteiro, sem filtrar.** Só ficam de fora os links que

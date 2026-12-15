@@ -2,7 +2,7 @@
 """Converte um catálogo no formato AIO/OQB (nx-links.json) numa loja para o Kefir Hub.
 
     python3 tools/oqb_to_kefir.py <url-ou-arquivo.json> [--filtro filter.yaml] [--saida store]
-                                  [--base-download URL] [--manter-duplicados] [--so-relatorio]
+                                  [--base-download URL] [--manter-duplicados] [--so-relatorio] [--sem-filtro]
 
     --filtro: YAML (padrão: filter.yaml ao lado de tools/); sem o arquivo, converte tudo sem filtrar.
 
@@ -253,12 +253,18 @@ def main():
                     help="YAML com os filtros; se o arquivo não existir, converte tudo sem filtrar")
     ap.add_argument("--saida", default="store")
     ap.add_argument("--base-download", default="https://github.com/andrelsjunior/switch-store/releases/download/store")
+    ap.add_argument("--sem-filtro", action="store_true",
+                    help="ignora o filter.yaml e converte o catálogo inteiro (só links de release do GitHub)")
     ap.add_argument("--manter-duplicados", action="store_true", help="não tira o que já está na loja padrão")
     ap.add_argument("--so-relatorio", action="store_true", help="só mostra o que entra e o que sai, sem baixar")
     args = ap.parse_args()
 
     catalog = load_json(args.catalogo)
-    filt = load_filter(args.filtro)
+    if args.sem_filtro:
+        print("aviso: --sem-filtro: filter.yaml ignorado, nada é bloqueado", file=sys.stderr)
+        filt = {}
+    else:
+        filt = load_filter(args.filtro)
     descs = dict(catalog.get("apps_descripciones") or {})
     descs.update(filt.get("descricoes_pt") or {})
     dedupe = filt.get("tirar_duplicados_da_loja_padrao", False) and not args.manter_duplicados
