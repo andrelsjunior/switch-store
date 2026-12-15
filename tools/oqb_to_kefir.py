@@ -121,17 +121,47 @@ def load_filter(path):
         return yaml.safe_load(f) or {}
 
 
+GL_LINK = re.compile(r"^https://gitlab\.com/(.+?)/-/releases/(?:permalink/latest|([^/]+))/downloads/([^?#]+)$")
+CB_LINK = re.compile(r"^https://codeberg\.org/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/?#]+)$")
+
+
+def parse_link(link):
+    """Fonte de um link de download: github / gitlab / codeberg (releases com versão) ou direct (link solto)."""
+    m = GH_LINK.match(link)
+    if m:
+        return {"kind": "github", "id": f"{m.group(1)}/{m.group(2)}", "owner": m.group(1),
+                "tag": m.group(3), "asset": m.group(4)}
+    m = GL_LINK.match(link)
+    if m:
+        return {"kind": "gitlab", "id": m.group(1), "owner": m.group(1).split("/")[0],
+                "tag": m.group(2), "asset": os.path.basename(m.group(3))}
+    m = CB_LINK.match(link)
+    if m:
+        return {"kind": "codeberg", "id": f"{m.group(1)}/{m.group(2)}", "owner": m.group(1),
+                "tag": None if m.group(3) == "latest" else m.group(3), "asset": m.group(4)}
+    host = urllib.parse.urlparse(link).hostname or ""
+    return {"kind": "direct", "id": link, "owner": host, "tag": None,
+            "asset": os.path.basename(urllib.parse.urlparse(link).path) or "download"}
+
+
+def direct_allowed(name, src, filt):
+    allow = filt.get("fontes_permitidas") or {}
+    host = src["owner"].lower()
+    domains = [d.lower().lstrip(".") for d in (allow.get("dominios") or [])]
+    return name in (allow.get("apps") or {}) or any(host == d or host.endswith("." + d) for d in domains)
+
+
 def blocked_reason(name, link, group, filt):
     if group in (filt.get("categorias_bloqueadas") or {}):
         return filt["categorias_bloqueadas"][group]
     for rx, why in (filt.get("nomes_bloqueados") or {}).items():
         if re.search(rx, name):
             return why
-    m = GH_LINK.match(link)
-    if not m:
-        return "link fora do GitHub (não dá para conferir a release)"
-    if m.group(1).lower() in {k.lower() for k in (filt.get("donos_bloqueados") or {})}:
-        return (filt.get("donos_bloqueados") or {}).get(m.group(1), "dono bloqueado")
+    src = parse_link(link)
+    if src["kind"] == "direct" and not direct_allowed(name, src, filt):
+        return "link direto fora de GitHub/GitLab/Codeberg e não permitido (veja fontes_permitidas no filter.yaml)"
+    if src["owner"].lower() in {k.lower() for k in (filt.get("donos_bloqueados") or {})}:
+        return (filt.get("donos_bloqueados") or {}).get(src["owner"], "dono bloqueado")
     return None
 
 
@@ -238,14 +268,53 @@ def build_zip(asset_name, data, install_dir, info):
     return out.getvalue(), extracted, binary, manifest, icon
 
 
+def get_release(src, tag):
+    """Release normalizada: tag, assets [{name, url}], body, published (AAAA-MM-DD), page."""
+    kind, sid = src["kind"], src["id"]
+    if kind == "github":
+        r = fetch(f"https://api.github.com/repos/{sid}/releases/" +
+                  (f"tags/{urllib.parse.quote(tag)}" if tag else "latest"))
+        return {"tag": r.get("tag_name", ""), "body": r.get("body") or "", "published": (r.get("published_at") or "")[:10],
+                "assets": [{"name": a["name"], "url": a["browser_download_url"]} for a in r.get("assets", [])],
+                "page": f"https://github.com/{sid}"}
+    if kind == "gitlab":
+        proj = urllib.parse.quote(sid, safe="")
+        r = fetch(f"https://gitlab.com/api/v4/projects/{proj}/releases/" +
+                  (urllib.parse.quote(tag, safe="") if tag else "permalink/latest"))
+        links = (r.get("assets") or {}).get("links") or []
+        return {"tag": r.get("tag_name", ""), "body": r.get("description") or "", "published": (r.get("released_at") or "")[:10],
+                "assets": [{"name": l["name"], "url": l.get("direct_asset_url") or l["url"]} for l in links],
+                "page": f"https://gitlab.com/{sid}"}
+    if kind == "codeberg":
+        r = fetch(f"https://codeberg.org/api/v1/repos/{sid}/releases/" +
+                  (f"tags/{urllib.parse.quote(tag)}" if tag else "latest"))
+        return {"tag": r.get("tag_name", ""), "body": r.get("body") or "", "published": (r.get("published_at") or "")[:10],
+                "assets": [{"name": a["name"], "url": a["browser_download_url"]} for a in r.get("assets", [])],
+                "page": f"https://codeberg.org/{sid}"}
+    # direct: sem release; a versão vem do ETag/Last-Modified (ou do hash do arquivo, depois de baixar)
+    version = ""
+    try:
+        req = urllib.request.Request(sid, headers=dict(UA), method="HEAD")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            etag = (r.headers.get("ETag") or "").strip('W/"')
+            mod = r.headers.get("Last-Modified") or ""
+        if etag:
+            version = "etag-" + etag[:16]
+        elif mod:
+            version = datetime.strptime(mod, "%a, %d %b %Y %H:%M:%S %Z").strftime("%Y.%m.%d-%H%M")
+    except Exception:
+        pass
+    return {"tag": version, "body": "", "published": "", "assets": [{"name": src["asset"], "url": sid}],
+            "page": f"https://{src['owner']}", "direct": True}
+
+
 def build_package(app, out_dir, base_download, descs, previous=None):
-    owner, repo = app["repo"].split("/")
-    api = f"https://api.github.com/repos/{owner}/{repo}/releases/"
-    release = fetch(api + (f"tags/{urllib.parse.quote(app['tag'])}" if app.get("tag") else "latest"))
-    tag = release.get("tag_name", "")
+    src = app["src"]
+    release = get_release(src, app.get("tag"))
+    tag = release["tag"]
     name = app["name"]
     old = (previous or {}).get(name)
-    if old and old.get("version") == tag and os.path.exists(os.path.join(out_dir, "zips", f"{name}.zip")):
+    if tag and old and old.get("version") == tag and os.path.exists(os.path.join(out_dir, "zips", f"{name}.zip")):
         old = dict(old)  # mesma versão: reaproveita o zip, só atualiza textos e o link
         old.update(category=app["category"], title=app["title"])
         old.pop("download", None)
@@ -253,10 +322,14 @@ def build_package(app, out_dir, base_download, descs, previous=None):
             old["download"] = f"{base_download.rstrip('/')}/{name}.zip"
         return old, -1
     rx = re.compile(app["asset"])
-    asset = next((a for a in release.get("assets", []) if rx.search(a["name"])), None)
+    asset = next((a for a in release["assets"] if rx.search(a["name"])), None)
     if not asset:
         raise RuntimeError(f"nenhum arquivo da release {tag} casa com {app['asset']!r}")
-    data = fetch(asset["browser_download_url"], binary=True)
+    data = fetch(asset["url"], binary=True)
+    if not tag:  # link direto sem ETag/Last-Modified: versão = hash do conteúdo
+        tag = "sha-" + hashlib.sha256(data).hexdigest()[:12]
+        if old and old.get("version") == tag and os.path.exists(os.path.join(out_dir, "zips", f"{name}.zip")):
+            return dict(old, category=app["category"], title=app["title"]), -1
     info = {"version": tag, "name": name, "title": app["title"]}
     zbytes, extracted, binary, manifest, icon = build_zip(asset["name"], data, app["install_dir"], info)
 
@@ -271,19 +344,19 @@ def build_package(app, out_dir, base_download, descs, previous=None):
         with open(os.path.join(pdir, "icon.png"), "wb") as f:
             f.write(icon)
 
-    published = (release.get("published_at") or "")[:10]
-    desc = descs.get(app["orig"], "")
+    published = release["published"]
+    desc = app.get("descricao") or descs.get(app["orig"], "")
     entry = {
         "category": app["category"],
         "name": name,
         "title": app["title"],
-        "author": owner,
+        "author": src["owner"],
         "version": tag,
         "updated": datetime.strptime(published, "%Y-%m-%d").strftime("%d/%m/%Y") if published else "",
         "description": desc[:120],
         "details": desc,
-        "changelog": (release.get("body") or "")[:4000],
-        "url": f"https://github.com/{owner}/{repo}",
+        "changelog": release["body"][:4000],
+        "url": release["page"],
         "license": "",
         "binary": binary or "none",
         "filesize": max(1, len(zbytes) // 1024),
@@ -295,6 +368,30 @@ def build_package(app, out_dir, base_download, descs, previous=None):
     if base_download:  # sem base, o Kefir Hub baixa de <loja>/zips/<nome>.zip
         entry["download"] = f"{base_download.rstrip('/')}/{name}.zip"
     return entry, len(zbytes)
+
+
+def list_sources(entries, filt):
+    """Domínios de links diretos do catálogo, para decidir à mão o que liberar em fontes_permitidas."""
+    hosts = {}
+    kinds = {}
+    for name, link, group in entries:
+        src = parse_link(link)
+        kinds[src["kind"]] = kinds.get(src["kind"], 0) + 1
+        if src["kind"] == "direct":
+            hosts.setdefault(src["owner"], []).append((name, group))
+    print("Links por tipo: " + ", ".join(f"{k} {v}" for k, v in sorted(kinds.items())))
+    if not hosts:
+        print("Nenhum link direto: tudo vem de releases do GitHub, GitLab ou Codeberg.")
+        return 0
+    print("Links diretos (só entram se o domínio ou o app estiver em fontes_permitidas no filter.yaml):")
+    for host, items in sorted(hosts.items(), key=lambda x: -len(x[1])):
+        ok = direct_allowed(items[0][0], {"owner": host}, filt)
+        groups = sorted({g for _, g in items})
+        sample = ", ".join(n for n, _ in items[:4]) + (f" e mais {len(items) - 4}" if len(items) > 4 else "")
+        print(f"  {'[permitido]' if ok else '[bloqueado]'} {host}: {len(items)} link(s), seções {', '.join(groups)}")
+        print(f"      ex.: {sample}")
+    print("Para liberar um domínio, confira o que ele serve e acrescente em fontes_permitidas.dominios no filter.yaml.")
+    return 0
 
 
 # ---------------------------------------------------------------- principal
@@ -311,38 +408,57 @@ def main():
                     help="ignora o filter.yaml e converte o catálogo inteiro (só links de release do GitHub)")
     ap.add_argument("--manter-duplicados", action="store_true", help="não tira o que já está na loja padrão")
     ap.add_argument("--so-relatorio", action="store_true", help="só mostra o que entra e o que sai, sem baixar")
+    ap.add_argument("--fontes", action="store_true",
+                    help="lista os domínios de links diretos do catálogo (fora de GitHub/GitLab/Codeberg) e se "
+                         "estão em fontes_permitidas; não muda nada")
     args = ap.parse_args()
 
     catalog = load_json(args.catalogo)
+    filt = load_filter(args.filtro)
     if args.sem_filtro:
-        print("aviso: --sem-filtro: filter.yaml ignorado, nada é bloqueado", file=sys.stderr)
-        filt = {}
-    else:
-        filt = load_filter(args.filtro)
+        # só os bloqueios saem; links diretos continuam precisando estar em fontes_permitidas
+        print("aviso: --sem-filtro: bloqueios do filter.yaml ignorados (links diretos ainda precisam de fontes_permitidas)",
+              file=sys.stderr)
+        filt = {"fontes_permitidas": filt.get("fontes_permitidas") or {}}
     descs = dict(catalog.get("apps_descripciones") or {})
     descs.update(filt.get("descricoes_pt") or {})
     dedupe = filt.get("tirar_duplicados_da_loja_padrao", False) and not args.manter_duplicados
     default_repos, default_names = default_store_index() if dedupe else (set(), set())
 
+    entries = collect(catalog)
+    if args.fontes:
+        return list_sources(entries, filt)
+    known = {n for n, _, _ in entries}
+    extra = ((filt.get("fontes_permitidas") or {}).get("apps") or {})
+    for name, cfg in extra.items():  # apps que não estão no catálogo, listados à mão no filtro
+        if name not in known and isinstance(cfg, dict) and cfg.get("url"):
+            entries.append((name, cfg["url"], "extra"))
+
     keep, removed = [], []
-    for name, link, group in collect(catalog):
-        ov = (filt.get("substituicoes") or {}).get(name, {})
-        why = None if ov.get("repo") else blocked_reason(name, link, group, filt)
+    for name, link, group in entries:
+        ov = dict((filt.get("substituicoes") or {}).get(name, {}))
+        if isinstance(extra.get(name), dict):
+            ov = {**extra[name], **ov}
+        forced = ov.get("repo") or ov.get("fonte")
+        why = None if forced else blocked_reason(name, link, group, filt)
         if why:
             removed.append((name, why))
             continue
-        m = GH_LINK.match(link)
-        repo = ov.get("repo") or f"{m.group(1)}/{m.group(2)}" if (ov.get("repo") or m) else None
-        if not repo:
-            removed.append((name, "link fora do GitHub"))
-            continue
-        if repo.lower() in default_repos or re.sub(r"[^a-z0-9]", "", re.sub(r"\(.*?\)", "", name).lower()) in default_names:
+        if ov.get("fonte"):
+            src = parse_link(ov["fonte"])
+        elif ov.get("repo"):  # atalho antigo: dono/repo no GitHub
+            src = {"kind": "github", "id": ov["repo"], "owner": ov["repo"].split("/")[0], "tag": None, "asset": ""}
+        else:
+            src = parse_link(link)
+        repo = src["id"] if src["kind"] != "direct" else src["owner"]
+        if (src["kind"] == "github" and repo.lower() in default_repos) or \
+                re.sub(r"[^a-z0-9]", "", re.sub(r"\(.*?\)", "", name).lower()) in default_names:
             removed.append((name, "já está na loja padrão do Kefir Hub"))
             continue
-        asset_name = m.group(4) if m else ""
+        asset_name = src["asset"]
         asset_rx = ov.get("asset") or ("^" + re.escape(asset_name) + "$" if asset_name else r"\.(nro|zip)$")
-        tag = ov["tag"] if "tag" in ov else (m.group(3) if m else None)
-        if tag is None and m and m.group(3):  # versão fixada no catálogo mas liberada no filtro: casa por extensão
+        tag = ov["tag"] if "tag" in ov else src["tag"]
+        if tag is None and src["tag"]:  # versão fixada no link mas liberada no filtro: casa por extensão
             asset_rx = ov.get("asset") or (r"\.zip$" if asset_name.endswith(".zip") else r"\.nro$")
         pkg_name = slug(name)
         if any(k["name"] == pkg_name for k in keep):  # ex.: "CardsNX (nuevo menú HOME)" e "CardsNX (como app)"
@@ -351,8 +467,10 @@ def main():
             "orig": name,
             "name": pkg_name,
             "title": ov.get("titulo", re.sub(r"\s*\((?:\d[\w.+-]*)\)\s*$", "", name)),
-            "repo": repo,
+            "repo": f"{src['kind']}:{repo}",
+            "src": src,
             "tag": tag,
+            "descricao": ov.get("descricao", ""),
             "asset": asset_rx,
             "install_dir": ov.get("install_dir", f"/switch/{pkg_name}"),
             "category": ov.get("categoria") or (filt.get("categoria_por_grupo") or {}).get(group, "tool"),

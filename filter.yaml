@@ -28,11 +28,27 @@ nomes_bloqueados:
   "(?i)^chiaki$": substituído pelo Akira (chiaki-ng), que está na loja padrão
   "(?i)nexvyn": tem loja própria de apps e jogos que não dá para conferir
 
+# Links que não são releases do GitHub, GitLab ou Codeberg (link direto para um .zip/.nro) só entram se
+# estiverem aqui. Vale também com --sem-filtro. Para ver quais domínios um catálogo usa:
+#   oqb-to-kefir <catálogo> --fontes
+# Confira o que o domínio serve antes de liberar: o catálogo não decide isso sozinho.
+fontes_permitidas:
+  dominios: []
+  #   - switch.cdn.fortheusers.org
+  apps: {}
+  # Apps fora do catálogo, por link (de release ou direto). Campos opcionais: categoria, titulo, descricao,
+  # install_dir, asset.
+  #   "TounceHLE":
+  #     url: https://gitlab.com/c4ndyf1sh/TounceHLE/-/releases/permalink/latest/downloads/TounceHLE-Switch1.nro
+  #     categoria: emu
+  #     descricao: Port do touchHLE (emulador de apps antigos de iOS). Você fornece os apps.
+
 # Tirar o que já existe na loja padrão do Kefir Hub (fortheusers). A flag --manter-duplicados desliga.
 tirar_duplicados_da_loja_padrao: true
 
-# Ajustes por app (nome exato do catálogo). Campos: repo, asset (regex), tag (null = última release),
-# install_dir, categoria, titulo. Um app com "repo" aqui entra mesmo se o link original for bloqueado.
+# Ajustes por app (nome exato do catálogo). Campos: repo (dono/repo no GitHub) ou fonte (link de release no
+# GitHub/GitLab/Codeberg ou link direto), asset (regex), tag (null = última release), install_dir, categoria,
+# titulo, descricao. Um app com "repo" ou "fonte" aqui entra mesmo se o link original for bloqueado.
 substituicoes:
   "ReverseNX-RT (2.2.1+r1)":
     repo: ppkantorski/ReverseNX-RT
