@@ -1,0 +1,61 @@
+# Filtro aplicado ao catálogo no formato AIO/OQB (nx-links.json) por tools/oqb_to_kefir.py.
+# Tudo o que casar com um bloqueio fica de fora, com o motivo no relatório.
+# Sem este arquivo, o script converte o catálogo inteiro, sem filtrar.
+
+# Seções do catálogo que saem inteiras.  seção: motivo
+categorias_bloqueadas:
+  apps_ports: ports de jogos comerciais distribuídos sem licença
+  apps_instaladores: lojas e instaladores de jogos (o Kefir Hub já instala jogos)
+  apps_oqb: builds próprios do OQB; preferimos a versão oficial de cada app
+
+# Donos de repositório no GitHub cujos links saem.  dono: motivo
+donos_bloqueados:
+  ohquebacan: rebuild do OQB, não é a fonte oficial
+
+# Regex sobre o nome do app.  regex: motivo
+nomes_bloqueados:
+  "(?i)stremio|stremnx|switchstream|thugtv|anipm|xuper": streaming de filmes, séries e anime sem licença
+  "(?i)shop|torrent|pipensx|freeshop|cyberfoil|nxdock": loja ou instalador de jogos
+  "(?i)nextendo|prelude": Nextendo Network fechou por DMCA
+  "(?i)youtube.*nsp|spotib|switube": baixa conteúdo contra os termos do serviço
+  "(?i)horizon-oc": tela preta no firmware 23.6 (o kefir desativa)
+  "(?i)autorun": versão de teste
+  "(?i)drastic": DraStic é software fechado, o port não é autorizado
+  "(?i)nethersx2": baseado no AetherSX2, de código fechado
+  "(?i)duckstation": licença CC BY-NC-ND não permite redistribuir versões modificadas
+  "(?i)cores/bios|bios": pacote com BIOS de console, que tem copyright
+  "(?i)^sys-con": já vem no kefir
+  "(?i)^chiaki$": substituído pelo Akira (chiaki-ng), que está na loja padrão
+  "(?i)nexvyn": tem loja própria de apps e jogos que não dá para conferir
+
+# Tirar o que já existe na loja padrão do Kefir Hub (fortheusers). A flag --manter-duplicados desliga.
+tirar_duplicados_da_loja_padrao: true
+
+# Ajustes por app (nome exato do catálogo). Campos: repo, asset (regex), tag (null = última release),
+# install_dir, categoria, titulo. Um app com "repo" aqui entra mesmo se o link original for bloqueado.
+substituicoes:
+  "ReverseNX-RT (2.2.1+r1)":
+    repo: ppkantorski/ReverseNX-RT
+    asset: '\.ovl$'
+    install_dir: /switch/.overlays
+    categoria: advanced
+  "ARCropolis y Skyline":
+    repo: Raytwo/ARCropolis
+    asset: 'release\.zip$'
+    titulo: ARCropolis (mods do Smash Ultimate)
+  "osu!stream":
+    categoria: game
+  "Switch Hero":
+    categoria: game
+  "Fizeau (2.8.3)":
+    tag: null
+
+# Categoria da loja (game, emu, tool, advanced, theme, misc) para cada seção do catálogo.
+categoria_por_grupo:
+  apps_emuladores: emu
+  apps_mods: tool
+  apps_sysmodules: advanced
+  apps_sistema: tool
+
+# Descrições próprias, por nome exato do catálogo (substituem as do catálogo, que vêm em espanhol).
+descricoes_pt: {}

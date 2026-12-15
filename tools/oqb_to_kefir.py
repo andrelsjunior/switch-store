@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Converte um catálogo no formato AIO/OQB (nx-links.json) numa loja para o Kefir Hub.
+
+    python3 tools/oqb_to_kefir.py <url-ou-arquivo.json> [--filtro filter.yaml] [--saida store]
+                                  [--base-download URL] [--manter-duplicados] [--so-relatorio]
+
+    --filtro: YAML (padrão: filter.yaml ao lado de tools/); sem o arquivo, converte tudo sem filtrar.
+
+O que faz:
+  1. lê o catálogo (seções apps_*, com nome -> link direto de download);
+  2. tira o que o filtro bloqueia (categorias, donos, nomes) e o que não está no GitHub;
+  3. tira o que já existe na loja padrão do Kefir Hub (fortheusers), a não ser com --manter-duplicados;
+  4. baixa cada app da release do GitHub, monta o zip no layout do cartão
+     (com manifest.install e info.json) e extrai o ícone de dentro do .nro;
+  5. escreve <saida>/repo.json, <saida>/packages/<nome>/{icon.png,manifest.install} e <saida>/zips/<nome>.zip.
+
+Os zips ficam fora do git: suba-os como assets de uma release (ver publish.sh). Por isso cada
+entrada do repo.json traz "download" = <base-download>/<nome>.zip.
+
+Formato de saída: o do Homebrew App Store, que o Kefir Hub lê de /config/kefir/appstore_sources.txt.
+Filtros em filter.yaml (PyYAML); sem o arquivo, nada é filtrado.
+Biblioteca padrão + Pillow (ícone JPEG do .nro -> PNG) + PyYAML (só com filtro).
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import struct
+import sys
+import urllib.parse
+import urllib.request
+import zipfile
+from datetime import datetime
+
+FORTHEUSERS = "https://switch.cdn.fortheusers.org/repo.json"
+SD_ROOTS = ("switch/", "atmosphere/", "config/", "retroarch/", "roms/", "bootloader/")
+GH_LINK = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/releases/(?:latest/download|download/([^/]+))/([^/?#]+)$")
+UA = {"User-Agent": "switch-store-builder"}
+
+
+# ---------------------------------------------------------------- rede
+
+def fetch(url, binary=False):
+    req = urllib.request.Request(url, headers=dict(UA))
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and "api.github.com" in url:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = r.read()
+    return data if binary else json.loads(data)
+
+
+def load_json(src):
+    if re.match(r"^https?://", src):
+        return fetch(src)
+    with open(src, encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ---------------------------------------------------------------- catálogo + filtro
+
+def slug(text):
+    s = re.sub(r"\(.*?\)", "", text).lower()
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s or "app"
+
+
+def collect(catalog):
+    """[(nome, link, grupo)] de todas as seções apps_*; a seção 'apps' (que repete tudo) só completa."""
+    seen, out = set(), []
+    for key, section in catalog.items():
+        if not key.startswith("apps_") or not isinstance(section, dict):
+            continue
+        if key in ("apps_descripciones", "apps_grupos"):
+            continue
+        for name, link in section.items():
+            if isinstance(link, str) and name not in seen:
+                seen.add(name)
+                out.append((name, link, key))
+    for name, link in (catalog.get("apps") or {}).items():
+        if isinstance(link, str) and name not in seen:
+            seen.add(name)
+            out.append((name, link, "apps"))
+    return out
+
+
+def load_filter(path):
+    """Lê o YAML de filtros. Sem o arquivo, devolve um filtro vazio: nada é bloqueado."""
+    if not os.path.exists(path):
+        print(f"aviso: {path} não existe; convertendo o catálogo inteiro, sem filtrar", file=sys.stderr)
+        return {}
+    import yaml  # só é preciso quando há filtro
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def blocked_reason(name, link, group, filt):
+    if group in (filt.get("categorias_bloqueadas") or {}):
+        return filt["categorias_bloqueadas"][group]
+    for rx, why in (filt.get("nomes_bloqueados") or {}).items():
+        if re.search(rx, name):
+            return why
+    m = GH_LINK.match(link)
+    if not m:
+        return "link fora do GitHub (não dá para conferir a release)"
+    if m.group(1).lower() in {k.lower() for k in (filt.get("donos_bloqueados") or {})}:
+        return (filt.get("donos_bloqueados") or {}).get(m.group(1), "dono bloqueado")
+    return None
+
+
+def default_store_index():
+    try:
+        pkgs = fetch(FORTHEUSERS)["packages"]
+    except Exception as e:  # sem a loja padrão, não dá para tirar duplicados: segue sem
+        print(f"aviso: não consegui ler a loja padrão ({e})", file=sys.stderr)
+        return set(), set()
+    repos = set()
+    for p in pkgs:
+        m = re.match(r"https://github\.com/([^/]+/[^/#?]+)", p.get("url", ""))
+        if m:
+            repos.add(m.group(1).lower().removesuffix(".git").removesuffix("/releases"))
+    names = {re.sub(r"[^a-z0-9]", "", (p.get("title") or p["name"]).lower()) for p in pkgs}
+    return repos, names
+
+
+# ---------------------------------------------------------------- pacote
+
+def nro_icon_png(nro):
+    """Ícone embutido no .nro (seção ASET), convertido para PNG 256x256. None se não houver."""
+    if len(nro) < 0x20 or nro[0x10:0x14] != b"NRO0":
+        return None
+    size = struct.unpack_from("<I", nro, 0x18)[0]
+    if nro[size:size + 4] != b"ASET":
+        return None
+    off, length = struct.unpack_from("<QQ", nro, size + 8)
+    raw = nro[size + off:size + off + length]
+    if not raw:
+        return None
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(raw)).convert("RGB").resize((256, 256))
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def plan_layout(asset_name, members, install_dir):
+    install_dir = install_dir.strip("/")
+    if members is None:
+        return [(f"{install_dir}/{os.path.basename(asset_name)}", None)]
+    files = [m for m in members if not m.endswith("/") and not m.startswith("__MACOSX/")
+             and os.path.basename(m) != ".DS_Store"]
+    # zip com uma pasta só por cima (ex.: "Fizeau/switch/..."): descasca essa pasta
+    tops = {m.split("/", 1)[0] for m in files}
+    if len(tops) == 1 and all("/" in m for m in files):
+        inner = [m.split("/", 1)[1] for m in files]
+        if any(i.lower().startswith(SD_ROOTS) for i in inner):
+            files, strip = inner, dict(zip(inner, files))
+        else:
+            strip = {m: m for m in files}
+    else:
+        strip = {m: m for m in files}
+    if any(m.lower().startswith(SD_ROOTS) for m in files):
+        # já vem no layout do cartão: pastas ficam na raiz (ex.: "ultimate/" do ARCropolis),
+        # arquivos soltos (README, LICENSE) vão para a pasta do app
+        return [(m if "/" in m else f"{install_dir}/{m}", strip[m]) for m in files]
+    return [(f"{install_dir}/{m}", strip[m]) for m in files]
+
+
+def build_zip(asset_name, data, install_dir, info):
+    src, members = None, None
+    if asset_name.lower().endswith(".zip"):
+        src = zipfile.ZipFile(io.BytesIO(data))
+        members = src.namelist()
+    layout = plan_layout(asset_name, members, install_dir)
+    paths = [p for p, _ in layout]
+    # o app que o Kefir Hub abre: um .nro em switch/ (plugins em atmosphere/ não são apps)
+    binary = next(("/" + p for p in paths if p.lower().endswith(".nro") and p.lower().startswith("switch/")), "")
+    icon, extracted = None, 0
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for path, member in layout:
+            body = data if member is None else src.read(member)
+            extracted += len(body)
+            z.writestr(path, body)
+            if icon is None and path.lower().endswith(".nro"):
+                icon = nro_icon_png(body)
+        manifest = "".join(f"U: {p}\n" for p in paths)
+        z.writestr("manifest.install", manifest)
+        z.writestr("info.json", json.dumps(dict(info, binary=binary)) + "\n")
+    return out.getvalue(), extracted, binary, manifest, icon
+
+
+def build_package(app, out_dir, base_download, descs):
+    owner, repo = app["repo"].split("/")
+    api = f"https://api.github.com/repos/{owner}/{repo}/releases/"
+    release = fetch(api + (f"tags/{urllib.parse.quote(app['tag'])}" if app.get("tag") else "latest"))
+    tag = release.get("tag_name", "")
+    rx = re.compile(app["asset"])
+    asset = next((a for a in release.get("assets", []) if rx.search(a["name"])), None)
+    if not asset:
+        raise RuntimeError(f"nenhum arquivo da release {tag} casa com {app['asset']!r}")
+    data = fetch(asset["browser_download_url"], binary=True)
+    name = app["name"]
+    info = {"version": tag, "name": name, "title": app["title"]}
+    zbytes, extracted, binary, manifest, icon = build_zip(asset["name"], data, app["install_dir"], info)
+
+    os.makedirs(os.path.join(out_dir, "zips"), exist_ok=True)
+    with open(os.path.join(out_dir, "zips", f"{name}.zip"), "wb") as f:
+        f.write(zbytes)
+    pdir = os.path.join(out_dir, "packages", name)
+    os.makedirs(pdir, exist_ok=True)
+    with open(os.path.join(pdir, "manifest.install"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(manifest)
+    if icon:
+        with open(os.path.join(pdir, "icon.png"), "wb") as f:
+            f.write(icon)
+
+    published = (release.get("published_at") or "")[:10]
+    desc = descs.get(app["orig"], "")
+    return {
+        "category": app["category"],
+        "name": name,
+        "title": app["title"],
+        "author": owner,
+        "version": tag,
+        "updated": datetime.strptime(published, "%Y-%m-%d").strftime("%d/%m/%Y") if published else "",
+        "description": desc[:120],
+        "details": desc,
+        "changelog": (release.get("body") or "")[:4000],
+        "url": f"https://github.com/{owner}/{repo}",
+        "license": "",
+        "binary": binary or "none",
+        "filesize": max(1, len(zbytes) // 1024),
+        "extracted": max(1, extracted // 1024),
+        "md5": hashlib.md5(zbytes).hexdigest(),
+        "screens": 0,
+        "app_dls": 0,
+        "download": f"{base_download.rstrip('/')}/{name}.zip",
+    }, len(zbytes)
+
+
+# ---------------------------------------------------------------- principal
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("catalogo", help="URL ou arquivo do nx-links.json")
+    ap.add_argument("--filtro", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "filter.yaml"),
+                    help="YAML com os filtros; se o arquivo não existir, converte tudo sem filtrar")
+    ap.add_argument("--saida", default="store")
+    ap.add_argument("--base-download", default="https://github.com/andrelsjunior/switch-store/releases/download/store")
+    ap.add_argument("--manter-duplicados", action="store_true", help="não tira o que já está na loja padrão")
+    ap.add_argument("--so-relatorio", action="store_true", help="só mostra o que entra e o que sai, sem baixar")
+    args = ap.parse_args()
+
+    catalog = load_json(args.catalogo)
+    filt = load_filter(args.filtro)
+    descs = dict(catalog.get("apps_descripciones") or {})
+    descs.update(filt.get("descricoes_pt") or {})
+    dedupe = filt.get("tirar_duplicados_da_loja_padrao", False) and not args.manter_duplicados
+    default_repos, default_names = default_store_index() if dedupe else (set(), set())
+
+    keep, removed = [], []
+    for name, link, group in collect(catalog):
+        ov = (filt.get("substituicoes") or {}).get(name, {})
+        why = None if ov.get("repo") else blocked_reason(name, link, group, filt)
+        if why:
+            removed.append((name, why))
+            continue
+        m = GH_LINK.match(link)
+        repo = ov.get("repo") or f"{m.group(1)}/{m.group(2)}" if (ov.get("repo") or m) else None
+        if not repo:
+            removed.append((name, "link fora do GitHub"))
+            continue
+        if repo.lower() in default_repos or re.sub(r"[^a-z0-9]", "", re.sub(r"\(.*?\)", "", name).lower()) in default_names:
+            removed.append((name, "já está na loja padrão do Kefir Hub"))
+            continue
+        asset_name = m.group(4) if m else ""
+        asset_rx = ov.get("asset") or ("^" + re.escape(asset_name) + "$" if asset_name else r"\.(nro|zip)$")
+        tag = ov["tag"] if "tag" in ov else (m.group(3) if m else None)
+        if tag is None and m and m.group(3):  # versão fixada no catálogo mas liberada no filtro: casa por extensão
+            asset_rx = ov.get("asset") or (r"\.zip$" if asset_name.endswith(".zip") else r"\.nro$")
+        pkg_name = slug(name)
+        if any(k["name"] == pkg_name for k in keep):  # ex.: "CardsNX (nuevo menú HOME)" e "CardsNX (como app)"
+            pkg_name = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+        keep.append({
+            "orig": name,
+            "name": pkg_name,
+            "title": ov.get("titulo", re.sub(r"\s*\((?:\d[\w.+-]*)\)\s*$", "", name)),
+            "repo": repo,
+            "tag": tag,
+            "asset": asset_rx,
+            "install_dir": ov.get("install_dir", f"/switch/{pkg_name}"),
+            "category": ov.get("categoria") or (filt.get("categoria_por_grupo") or {}).get(group, "tool"),
+        })
+
+    print(f"== Entram ({len(keep)})")
+    for a in keep:
+        print(f"  + {a['orig']}  [{a['repo']}{' @' + a['tag'] if a['tag'] else ''}] -> {a['category']}")
+    print(f"== Ficam de fora ({len(removed)})")
+    by_reason = {}
+    for n, why in removed:
+        by_reason.setdefault(why, []).append(n)
+    for why, names in sorted(by_reason.items(), key=lambda x: -len(x[1])):
+        sample = ", ".join(names[:6]) + (f" e mais {len(names) - 6}" if len(names) > 6 else "")
+        print(f"  - {why} ({len(names)}): {sample}")
+    if args.so_relatorio:
+        return 0
+
+    os.makedirs(args.saida, exist_ok=True)
+    packages, failed = [], []
+    for a in keep:
+        try:
+            entry, size = build_package(a, args.saida, args.base_download, descs)
+            packages.append(entry)
+            print(f"  ok {a['name']}: {entry['version']} ({size // 1024} KB){'' if os.path.exists(os.path.join(args.saida, 'packages', a['name'], 'icon.png')) else ' sem ícone'}")
+        except Exception as e:  # um app quebrado não derruba a loja
+            failed.append((a["orig"], str(e)))
+            print(f"  FALHOU {a['name']}: {e}", file=sys.stderr)
+    with open(os.path.join(args.saida, "repo.json"), "w", encoding="utf-8") as f:
+        json.dump({"packages": packages}, f, ensure_ascii=False, indent=1)
+    print(f"{len(packages)} apps -> {args.saida}/repo.json; {len(failed)} falharam")
+    return 1 if failed and not packages else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
